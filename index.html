@@ -1,0 +1,287 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#16302d">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="ถ่ายบิล">
+<meta name="referrer" content="no-referrer">
+<title>ถ่ายบิล → สมุดรายวัน</title>
+<style>
+:root{--bg:#f3f1ec;--panel:#fff;--ink:#1d2327;--mut:#6a737b;--line:#dedad2;--acc:#0f5f58;--acc2:#e3f1ee;--warn:#a15c00;--warn2:#fff3dc;--err:#b3261e;--err2:#fde9e7;--ok:#1a7a3c;--ok2:#e4f4e8}
+*{box-sizing:border-box}
+html,body{margin:0}
+body{font-family:"Sarabun","Noto Sans Thai","Leelawadee UI","Tahoma",system-ui,-apple-system,sans-serif;font-size:16px;color:var(--ink);background:var(--bg);min-height:100vh;padding-bottom:env(safe-area-inset-bottom)}
+header{background:#16302d;color:#fff;padding:14px 16px calc(14px) ;padding-top:calc(14px + env(safe-area-inset-top));display:flex;align-items:center;gap:10px}
+.logo{width:34px;height:34px;border-radius:8px;background:#e8c46a;color:#16302d;display:grid;place-items:center;font-weight:700}
+header b{font-size:17px}
+header small{display:block;color:#b9cfcb;font-size:12px}
+main{padding:14px 16px;max-width:560px;margin:0 auto}
+.st{display:flex;gap:8px;align-items:flex-start;padding:10px 12px;border-radius:10px;font-size:14px;line-height:1.5;margin-bottom:12px;background:var(--panel);border:1px solid var(--line)}
+.st.ok{background:var(--ok2);border-color:#b9dcc4;color:var(--ok)} .st.warn{background:var(--warn2);border-color:#e9cf9d;color:var(--warn)} .st.err{background:var(--err2);border-color:#f0c2bd;color:var(--err)}
+.dot{width:9px;height:9px;border-radius:50%;background:currentColor;flex:none;margin-top:7px}
+.big{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;width:100%;min-height:150px;border:0;border-radius:16px;background:var(--acc);color:#fff;font:inherit;font-size:21px;font-weight:700;cursor:pointer;box-shadow:0 4px 14px #0f5f5840}
+.big span{font-size:44px;line-height:1}
+.big small{font-size:13px;font-weight:500;opacity:.85}
+.row{display:flex;gap:10px;margin-top:10px}
+.btn{flex:1;border:1px solid #c9c4b9;background:#fff;border-radius:12px;padding:13px 10px;font:inherit;font-size:15px;font-weight:600;color:var(--ink);cursor:pointer}
+input[type=file]{display:none}
+h2{font-size:15px;margin:20px 0 8px;color:var(--mut);font-weight:600}
+.list{display:grid;gap:8px}
+.it{display:flex;gap:10px;align-items:center;background:#fff;border:1px solid var(--line);border-radius:12px;padding:8px}
+.it img{width:52px;height:52px;object-fit:cover;border-radius:8px;background:#eee;flex:none}
+.it .t{flex:1;min-width:0;font-size:14px;line-height:1.4}
+.it .t b{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-weight:600}
+.it .s{font-size:13px;color:var(--mut)}
+.it.done .s{color:var(--ok)} .it.fail .s{color:var(--err)} .it.sent .s{color:var(--warn)}
+.it button{border:1px solid #c9c4b9;background:#fff;border-radius:8px;padding:7px 10px;font:inherit;font-size:13px}
+.empty{color:var(--mut);font-size:14px;text-align:center;padding:14px}
+.tips{font-size:13px;color:var(--mut);line-height:1.7;padding-left:18px;margin:8px 0}
+.need{background:#fff;border:1px solid var(--line);border-radius:12px;padding:18px;line-height:1.7}
+.foot{font-size:12px;color:var(--mut);margin-top:18px;line-height:1.6}
+</style>
+</head>
+<body>
+<header><div class="logo">ภพ</div><div><b>ถ่ายบิล → สมุดรายวันจ่าย</b><small>ส่งภาพเข้าโปรแกรมบน PC แบบเข้ารหัส</small></div></header>
+<main id="app"></main>
+<script>
+/* mlink.js — ส่งภาพบิลจากมือถือเข้าโปรแกรมบน PC (ใช้ร่วมกันทั้งฝั่ง PC และหน้าเว็บมือถือ)
+   - ตัวกลางส่งต่อ: ntfy (ค่าตั้งต้น https://ntfy.sh) — publish ด้วย POST, รับด้วย Server-Sent Events
+   - ทุกข้อความเข้ารหัส AES-GCM 256 บิตในเครื่องก่อนส่ง กุญแจอยู่ใน QR code เท่านั้น (ส่วนหลัง # ของลิงก์ ไม่ถูกส่งไป server)
+     ตัวกลางเห็นแค่ข้อมูลที่ถูกเข้ารหัส เปิดดูภาพไม่ได้
+   - หัวข้อ (topic): <topic> = มือถือ → PC, <topic>-r = PC → มือถือ (ตอบรับ) */
+var TIMLink = (function () {
+  'use strict';
+  var te = new TextEncoder(), td = new TextDecoder();
+  var DEFAULT_RELAY = 'https://ntfy.sh';
+  function b64u(u8) {
+    var s = '';
+    for (var i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000));
+    return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  }
+  function unb64u(s) {
+    s = String(s || '').replace(/-/g, '+').replace(/_/g, '/');
+    while (s.length % 4) s += '=';
+    var b = atob(s), a = new Uint8Array(b.length);
+    for (var i = 0; i < b.length; i++) a[i] = b.charCodeAt(i);
+    return a;
+  }
+  function rand(n) { return crypto.getRandomValues(new Uint8Array(n)); }
+  function newPair() { return { topic: 'ti2j' + b64u(rand(18)), key: b64u(rand(32)) }; }
+  function validPair(p) { return !!(p && /^ti2j[-_A-Za-z0-9]{24}$/.test(p.topic) && /^[-_A-Za-z0-9]{43}$/.test(p.key)); }
+  function cleanRelay(r) { return String(r || DEFAULT_RELAY).trim().replace(/\/+$/, '') || DEFAULT_RELAY; }
+  function importKey(k) {
+    if (!self.crypto || !crypto.subtle) return Promise.reject(new Error('browser นี้เข้ารหัสไม่ได้ (ต้องเปิดผ่าน https หรือเป็นไฟล์ในเครื่อง)'));
+    return crypto.subtle.importKey('raw', unb64u(k), 'AES-GCM', false, ['encrypt', 'decrypt']);
+  }
+  /* [1 ไบต์ เวอร์ชัน=1][12 ไบต์ IV][ciphertext+tag] */
+  function seal(key, bytes) {
+    var iv = rand(12);
+    return crypto.subtle.encrypt({ name: 'AES-GCM', iv: iv }, key, bytes).then(function (ct) {
+      var out = new Uint8Array(13 + ct.byteLength);
+      out[0] = 1; out.set(iv, 1); out.set(new Uint8Array(ct), 13);
+      return out;
+    });
+  }
+  function unseal(key, u8) {
+    if (!u8 || u8.length < 29 || u8[0] !== 1) return Promise.reject(new Error('ข้อมูลไม่ใช่รูปแบบของโปรแกรมนี้'));
+    return crypto.subtle.decrypt({ name: 'AES-GCM', iv: u8.subarray(1, 13) }, key, u8.subarray(13))
+      .then(function (b) { return new Uint8Array(b); }, function () { throw new Error('ถอดรหัสไม่ได้ (กุญแจไม่ตรง)'); });
+  }
+  /* ภาพ: [4 ไบต์ ความยาว meta][meta JSON][ไฟล์ภาพ] */
+  function packPhoto(meta, img) {
+    var m = te.encode(JSON.stringify(meta)), out = new Uint8Array(4 + m.length + img.length);
+    new DataView(out.buffer).setUint32(0, m.length);
+    out.set(m, 4); out.set(img, 4 + m.length);
+    return out;
+  }
+  function unpackPhoto(u8) {
+    var n = new DataView(u8.buffer, u8.byteOffset, u8.byteLength).getUint32(0);
+    if (n > u8.length - 4) throw new Error('ข้อมูลภาพไม่ครบ');
+    return { meta: JSON.parse(td.decode(u8.subarray(4, 4 + n))), img: u8.subarray(4 + n) };
+  }
+  function sealJSON(key, obj) { return seal(key, te.encode(JSON.stringify(obj))).then(b64u); }
+  function unsealJSON(key, s) { return unseal(key, unb64u(s)).then(function (b) { return JSON.parse(td.decode(b)); }); }
+
+  function relayError(e, relay) {
+    if (e && e.relayStatus) return e;
+    return new Error('ติดต่อ ' + relay.replace(/^https?:\/\//, '') + ' ไม่ได้ — ตรวจอินเทอร์เน็ต หรือเครือข่ายบริษัทอาจบล็อก');
+  }
+  function post(relay, topic, body, query) {
+    relay = cleanRelay(relay);
+    // POST แบบ simple request (ไม่มี header พิเศษ) เพื่อไม่ต้องผ่าน CORS preflight
+    return fetch(relay + '/' + topic + (query || ''), { method: 'POST', body: body, credentials: 'omit' }).catch(function (e) { throw relayError(e, relay); }).then(function (r) {
+      if (r.ok) return r.json().catch(function () { return {}; });
+      var e = new Error(r.status === 429 ? 'ส่งถี่เกินไป — ระบบให้รอสักครู่' : r.status === 413 ? 'ภาพใหญ่เกินที่ server รับได้' : 'server ตอบกลับผิดปกติ (' + r.status + ')');
+      e.relayStatus = r.status; throw e;
+    });
+  }
+  function sendJSON(relay, topic, key, obj) { return sealJSON(key, obj).then(function (s) { return post(relay, topic, s); }); }
+  function sendPhoto(relay, topic, key, meta, img) {
+    return seal(key, packPhoto(meta, img)).then(function (u8) {
+      return post(relay, topic, new Blob([u8]), '?filename=' + encodeURIComponent((meta.id || 'bill') + '.bin'));
+    });
+  }
+  /* รับข้อความแบบต่อเนื่อง · since = id ข้อความล่าสุดที่เคยได้ หรือเวลา unix (วินาที) · ต่อใหม่เองเมื่อหลุด */
+  function subscribe(relay, topic, since, onMsg, onState) {
+    relay = cleanRelay(relay); onState = onState || function () { };
+    var es = null, closed = false, last = since ? String(since) : '', wait = 1000, timer = 0;
+    function connect() {
+      if (closed) return;
+      onState('connecting');
+      es = new EventSource(relay + '/' + topic + '/sse' + (last ? '?since=' + encodeURIComponent(last) : ''));
+      es.onopen = function () { wait = 1000; onState('open'); };
+      es.onmessage = function (e) {
+        var m; try { m = JSON.parse(e.data); } catch (x) { return; }
+        if (!m || m.event !== 'message') return;
+        if (m.id) last = m.id;
+        onMsg(m);
+      };
+      es.onerror = function () {
+        if (closed) return;
+        es.close(); onState('error');
+        timer = setTimeout(connect, wait); wait = Math.min(wait * 2, 30000);
+      };
+    }
+    connect();
+    return { close: function () { closed = true; clearTimeout(timer); if (es) es.close(); onState('closed'); } };
+  }
+  function fetchAttachment(url) {
+    return fetch(url, { credentials: 'omit' }).catch(function () { throw new Error('ดาวน์โหลดภาพจาก server ไม่ได้'); }).then(function (r) {
+      if (r.status === 404 || r.status === 410) throw new Error('ภาพหมดอายุบน server แล้ว — ให้ส่งจากมือถือใหม่');
+      if (!r.ok) throw new Error('ดาวน์โหลดภาพไม่ได้ (' + r.status + ')');
+      return r.arrayBuffer();
+    }).then(function (b) { return new Uint8Array(b); });
+  }
+  return {
+    DEFAULT_RELAY: DEFAULT_RELAY, newPair: newPair, validPair: validPair, cleanRelay: cleanRelay, importKey: importKey,
+    seal: seal, unseal: unseal, packPhoto: packPhoto, unpackPhoto: unpackPhoto, sealJSON: sealJSON, unsealJSON: unsealJSON,
+    post: post, sendJSON: sendJSON, sendPhoto: sendPhoto, subscribe: subscribe, fetchAttachment: fetchAttachment, b64u: b64u, unb64u: unb64u
+  };
+})();
+</script>
+<script>
+(function () {
+  'use strict';
+  var L = TIMLink, LS = 'bill-camera.pair', app = document.getElementById('app');
+  var P = null, key = null, sub = null, pcSeen = false, items = [], seq = 0, busy = false;
+  function h(tag, a) {
+    var el = document.createElement(tag), k, i;
+    for (k in a || {}) { var v = a[k]; if (v == null || v === false) continue; if (k === 'text') el.textContent = v; else if (k === 'class') el.className = v; else if (k.slice(0, 2) === 'on') el.addEventListener(k.slice(2), v); else if (k === 'disabled' || k === 'multiple') el[k] = !!v; else el.setAttribute(k, v); }
+    for (i = 2; i < arguments.length; i++) { var c = arguments[i]; if (c == null || c === false) continue; el.appendChild(typeof c === 'string' ? document.createTextNode(c) : c); }
+    return el;
+  }
+  function readPair() {
+    var q = {}; location.hash.replace(/^#/, '').split('&').forEach(function (kv) { var i = kv.indexOf('='); if (i > 0) q[kv.slice(0, i)] = decodeURIComponent(kv.slice(i + 1)); });
+    var p = q.t ? { topic: q.t, key: q.k, relay: q.r || '' } : null;
+    if (p && L.validPair(p)) { try { localStorage.setItem(LS, JSON.stringify(p)); } catch (e) { } return p; }
+    try { p = JSON.parse(localStorage.getItem(LS) || 'null'); } catch (e) { p = null; }
+    return L.validPair(p) ? p : null;
+  }
+  function device() { var u = navigator.userAgent; return /iPhone|iPad|iPod/.test(u) ? 'iPhone/iPad' : /Android/.test(u) ? 'Android' : 'มือถือ'; }
+
+  // ---------- ภาพ: ย่อให้ด้านยาวไม่เกิน 2800 px (เท่าที่ OCR ใช้) แล้วบันทึกเป็น JPEG — แก้ปัญหา HEIC ของ iPhone ไปในตัว ----------
+  function loadImage(file) {
+    if (self.createImageBitmap) return createImageBitmap(file).catch(function () { return viaImg(file); });
+    return viaImg(file);
+  }
+  function viaImg(file) {
+    return new Promise(function (res, rej) {
+      var u = URL.createObjectURL(file), im = new Image();
+      im.onload = function () { res(im); setTimeout(function () { URL.revokeObjectURL(u); }, 1000); };
+      im.onerror = function () { URL.revokeObjectURL(u); rej(new Error(/heic|heif/i.test(file.type + file.name) ? 'เปิดไฟล์ HEIC ไม่ได้ — ตั้งกล้องให้บันทึกเป็น JPG' : 'เปิดไฟล์ภาพนี้ไม่ได้')); };
+      im.src = u;
+    });
+  }
+  function toJpeg(file) {
+    return loadImage(file).then(function (im) {
+      var w = im.width || im.naturalWidth, hh = im.height || im.naturalHeight, s = Math.min(1, 2800 / Math.max(w, hh));
+      var c = document.createElement('canvas'); c.width = Math.round(w * s); c.height = Math.round(hh * s);
+      var g = c.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height); g.drawImage(im, 0, 0, c.width, c.height);
+      if (im.close) im.close();
+      return new Promise(function (res, rej) { c.toBlob(function (b) { b ? res(b) : rej(new Error('แปลงภาพไม่สำเร็จ')); }, 'image/jpeg', 0.88); });
+    });
+  }
+
+  // ---------- ส่ง ----------
+  function add(files) {
+    Array.prototype.forEach.call(files || [], function (f) {
+      var d = new Date(), id = Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+      var it = { id: id, file: f, n: ++seq, name: 'มือถือ ' + d.toLocaleDateString('th-TH', { day: 'numeric', month: 'short' }) + ' ' + d.toTimeString().slice(0, 5).replace(':', '.') + ' #' + seq + '.jpg', st: 'wait', msg: 'รอส่ง', url: null };
+      items.unshift(it);
+    });
+    paint(); pump();
+  }
+  function pump() {
+    if (busy) return;
+    var it = items.slice().reverse().filter(function (x) { return x.st === 'wait'; })[0];
+    if (!it) return;
+    busy = true; it.st = 'prep'; it.msg = 'กำลังย่อภาพ…'; paint();
+    (it.jpeg ? Promise.resolve(it.jpeg) : toJpeg(it.file).then(function (b) { it.jpeg = b; it.url = URL.createObjectURL(b); return b; }))
+      .then(function (b) { it.st = 'send'; it.msg = 'กำลังส่ง (' + (b.size / 1048576).toFixed(1) + ' MB)…'; paint(); return b.arrayBuffer(); })
+      .then(function (buf) { return L.sendPhoto(P.relay, P.topic, key, { t: 'photo', id: it.id, name: it.name, ts: Date.now(), dev: device() }, new Uint8Array(buf)); })
+      .then(function () { if (it.st !== 'done') { it.st = 'sent'; it.msg = pcSeen ? 'ส่งแล้ว — รอโปรแกรมบน PC รับ…' : 'ส่งแล้ว — จะเข้าโปรแกรมเมื่อเปิดโปรแกรมบน PC'; } },
+        function (e) { it.st = 'fail'; it.msg = e.message; if (e.relayStatus === 429) setTimeout(function () { if (it.st === 'fail') { it.st = 'wait'; pump(); } }, 15000); })
+      .then(function () { busy = false; paint(); pump(); });
+  }
+  function onReply(m) {
+    if (!m.message) return;
+    L.unsealJSON(key, m.message).then(function (o) {
+      if (o.t === 'online') { pcSeen = true; paint(); }
+      if (o.t === 'ack') {
+        pcSeen = true;
+        items.forEach(function (it) { if (it.id === o.id) { it.st = o.ok ? 'done' : 'fail'; it.msg = o.ok ? 'เข้าโปรแกรมแล้ว ✓' : 'PC รับไม่สำเร็จ: ' + (o.err || ''); } });
+        paint();
+      }
+    }).catch(function () { });
+  }
+
+  // ---------- หน้าจอ ----------
+  var cam = h('input', { type: 'file', accept: 'image/*', capture: 'environment', onchange: function () { add(cam.files); cam.value = ''; } });
+  var lib = h('input', { type: 'file', accept: 'image/*', multiple: true, onchange: function () { add(lib.files); lib.value = ''; } });
+  var conn = 'connecting';
+  function paint() {
+    app.textContent = '';
+    if (!P) {
+      app.appendChild(h('div', { class: 'need' }, h('b', { text: 'ยังไม่ได้เชื่อมกับโปรแกรมบน PC' }), h('br'),
+        'เปิดโปรแกรม “ใบกำกับภาษี → สมุดรายวันจ่าย” บน PC แล้วกด ', h('b', { text: '📱 รับภาพจากมือถือ' }), ' จากนั้นสแกน QR code ด้วยกล้องมือถือ'));
+      return;
+    }
+    var st = conn === 'error' ? ['err', 'ต่อ server ไม่ได้ — ตรวจอินเทอร์เน็ตของมือถือ (กำลังลองใหม่)']
+      : pcSeen ? ['ok', 'เชื่อมกับโปรแกรมบน PC แล้ว — ถ่ายบิลได้เลย']
+      : conn === 'open' ? ['warn', 'ยังไม่พบโปรแกรมบน PC ที่เปิดอยู่ — ถ่ายส่งไว้ได้ ภาพจะรอใน server ประมาณ 3 ชั่วโมง ให้เปิดโปรแกรมบน PC ภายในเวลานั้น']
+      : ['', 'กำลังเชื่อมต่อ…'];
+    app.appendChild(h('div', { class: 'st ' + st[0] }, h('span', { class: 'dot' }), h('span', { text: st[1] })));
+    app.appendChild(cam); app.appendChild(lib);
+    app.appendChild(h('button', { class: 'big', onclick: function () { cam.click(); } }, h('span', { text: '📷' }), 'ถ่ายบิล', h('small', { text: 'ถ่ายทีละใบ ให้เห็นทั้งใบ วางบนพื้นเรียบ แสงพอ' })));
+    app.appendChild(h('div', { class: 'row' }, h('button', { class: 'btn', onclick: function () { lib.click(); } }, '🖼️ เลือกจากอัลบั้ม')));
+    app.appendChild(h('h2', { text: 'ภาพที่ส่ง' }));
+    var list = h('div', { class: 'list' });
+    if (!items.length) list.appendChild(h('div', { class: 'empty', text: 'ยังไม่มีภาพ' }));
+    items.forEach(function (it) {
+      list.appendChild(h('div', { class: 'it ' + it.st }, it.url ? h('img', { src: it.url, alt: '' }) : h('img', { alt: '' }),
+        h('div', { class: 't' }, h('b', { text: it.name }), h('div', { class: 's', text: it.msg })),
+        it.st === 'fail' ? h('button', { text: 'ลองใหม่', onclick: function () { it.st = 'wait'; it.msg = 'รอส่ง'; paint(); pump(); } }) : null));
+    });
+    app.appendChild(list);
+    app.appendChild(h('ul', { class: 'tips' },
+      h('li', { text: 'ใบกำกับหลายหน้า ถ่ายทีละหน้า — โปรแกรมบน PC จะแยกเป็นทีละใบ' }),
+      h('li', { text: 'ใช้หน้านี้ซ้ำได้: กด “แชร์” แล้ว “เพิ่มไปยังหน้าจอโฮม” (iPhone) หรือเมนู ⋮ → “เพิ่มลงในหน้าจอหลัก” (Android)' })));
+    app.appendChild(h('p', { class: 'foot', text: 'ภาพถูกเข้ารหัสในมือถือก่อนส่ง ผ่าน ' + L.cleanRelay(P.relay).replace(/^https?:\/\//, '') + ' ซึ่งเปิดดูภาพไม่ได้ · ถ้า PC สร้าง QR ใหม่ ต้องสแกนใหม่' }));
+  }
+  function start() {
+    P = readPair(); paint();
+    if (!P) return;
+    L.importKey(P.key).then(function (k) {
+      key = k;
+      sub = L.subscribe(P.relay, P.topic + '-r', Math.floor(Date.now() / 1000) - 30, onReply, function (s) { conn = s === 'open' ? 'open' : s === 'error' ? 'error' : conn; paint(); });
+      return L.sendJSON(P.relay, P.topic, key, { t: 'hello', dev: device(), ts: Date.now() });
+    }).catch(function (e) { conn = 'error'; paint(); console.warn(e); });
+  }
+  window.addEventListener('hashchange', function () { if (sub) sub.close(); pcSeen = false; start(); });
+  start();
+})();
+</script>
+</body>
+</html>
