@@ -70,6 +70,8 @@ var TIMLink = (function () {
   function rand(n) { return crypto.getRandomValues(new Uint8Array(n)); }
   function newPair() { return { topic: 'ti2j' + b64u(rand(18)), key: b64u(rand(32)) }; }
   function validPair(p) { return !!(p && /^ti2j[-_A-Za-z0-9]{24}$/.test(p.topic) && /^[-_A-Za-z0-9]{43}$/.test(p.key)); }
+  /* รหัสจับคู่ 4 ตัว ไว้เทียบว่ามือถือกับ PC ใช้ QR ชุดเดียวกัน */
+  function pairCode(topic) { return String(topic || '').slice(4, 8).toUpperCase().replace(/-/g, 'X').replace(/_/g, 'Z'); }
   function cleanRelay(r) { return String(r || DEFAULT_RELAY).trim().replace(/\/+$/, '') || DEFAULT_RELAY; }
   function importKey(k) {
     if (!self.crypto || !crypto.subtle) return Promise.reject(new Error('browser นี้เข้ารหัสไม่ได้ (ต้องเปิดผ่าน https หรือเป็นไฟล์ในเครื่อง)'));
@@ -123,29 +125,45 @@ var TIMLink = (function () {
       return post(relay, topic, new Blob([u8]), '?filename=' + encodeURIComponent((meta.id || 'bill') + '.bin'));
     });
   }
-  /* รับข้อความแบบต่อเนื่อง · since = id ข้อความล่าสุดที่เคยได้ หรือเวลา unix (วินาที) · ต่อใหม่เองเมื่อหลุด */
+  /* รับข้อความ: Server-Sent Events + ดึงซ้ำเป็นระยะ (poll) เผื่อเครือข่าย/proxy/โปรแกรมป้องกันไวรัสกั้นการสตรีม
+     since = id ข้อความล่าสุดที่เคยได้ หรือเวลา unix (วินาที) · ต่อใหม่เองเมื่อหลุด · ข้อความซ้ำถูกตัดทิ้ง */
   function subscribe(relay, topic, since, onMsg, onState) {
     relay = cleanRelay(relay); onState = onState || function () { };
-    var es = null, closed = false, last = since ? String(since) : '', wait = 1000, timer = 0;
+    var es = null, closed = false, last = since ? String(since) : '', wait = 1000, timer = 0, ptimer = 0;
+    var state = '', sseUp = false, pollUp = false, failed = false, seen = {}, order = [], polling = false;
+    var POLL_MS = self.__ML_POLL_MS || 15000;
+    function refresh() { var s = sseUp || pollUp ? 'open' : failed ? 'error' : 'connecting'; if (s !== state) { state = s; onState(s); } }
+    function deliver(m) {
+      if (!m || m.event !== 'message' || !m.id || seen[m.id]) return;
+      seen[m.id] = 1; order.push(m.id); if (order.length > 500) delete seen[order.shift()];
+      last = m.id; onMsg(m);
+    }
     function connect() {
       if (closed) return;
-      onState('connecting');
       es = new EventSource(relay + '/' + topic + '/sse' + (last ? '?since=' + encodeURIComponent(last) : ''));
-      es.onopen = function () { wait = 1000; onState('open'); };
-      es.onmessage = function (e) {
-        var m; try { m = JSON.parse(e.data); } catch (x) { return; }
-        if (!m || m.event !== 'message') return;
-        if (m.id) last = m.id;
-        onMsg(m);
-      };
+      es.onopen = function () { wait = 1000; sseUp = true; refresh(); };
+      es.onmessage = function (e) { var m; try { m = JSON.parse(e.data); } catch (x) { return; } deliver(m); };
       es.onerror = function () {
         if (closed) return;
-        es.close(); onState('error');
+        es.close(); sseUp = false; failed = true; refresh();
         timer = setTimeout(connect, wait); wait = Math.min(wait * 2, 30000);
       };
     }
-    connect();
-    return { close: function () { closed = true; clearTimeout(timer); if (es) es.close(); onState('closed'); } };
+    function poll() {
+      if (closed || polling) return;
+      polling = true;
+      fetch(relay + '/' + topic + '/json?poll=1' + (last ? '&since=' + encodeURIComponent(last) : ''), { credentials: 'omit', cache: 'no-store' })
+        .then(function (r) { if (!r.ok) throw new Error('poll ' + r.status); return r.text(); })
+        .then(function (t) {
+          if (closed) return;
+          pollUp = true; refresh();
+          t.split('\n').forEach(function (line) { if (!line.trim()) return; try { deliver(JSON.parse(line)); } catch (x) { } });
+        }, function () { pollUp = false; failed = true; refresh(); })
+        .then(function () { polling = false; });
+    }
+    refresh(); connect();
+    setTimeout(poll, 2500); ptimer = setInterval(poll, POLL_MS);
+    return { close: function () { closed = true; clearTimeout(timer); clearInterval(ptimer); if (es) es.close(); onState('closed'); } };
   }
   function fetchAttachment(url) {
     return fetch(url, { credentials: 'omit' }).catch(function () { throw new Error('ดาวน์โหลดภาพจาก server ไม่ได้'); }).then(function (r) {
@@ -157,7 +175,7 @@ var TIMLink = (function () {
   return {
     DEFAULT_RELAY: DEFAULT_RELAY, newPair: newPair, validPair: validPair, cleanRelay: cleanRelay, importKey: importKey,
     seal: seal, unseal: unseal, packPhoto: packPhoto, unpackPhoto: unpackPhoto, sealJSON: sealJSON, unsealJSON: unsealJSON,
-    post: post, sendJSON: sendJSON, sendPhoto: sendPhoto, subscribe: subscribe, fetchAttachment: fetchAttachment, b64u: b64u, unb64u: unb64u
+    post: post, sendJSON: sendJSON, sendPhoto: sendPhoto, subscribe: subscribe, fetchAttachment: fetchAttachment, pairCode: pairCode, b64u: b64u, unb64u: unb64u
   };
 })();
 </script>
@@ -165,7 +183,7 @@ var TIMLink = (function () {
 (function () {
   'use strict';
   var L = TIMLink, LS = 'bill-camera.pair', app = document.getElementById('app');
-  var P = null, key = null, sub = null, pcSeen = false, items = [], seq = 0, busy = false;
+  var t0 = 0, nonce = '', P = null, key = null, sub = null, pcSeen = false, items = [], seq = 0, busy = false;
   function h(tag, a) {
     var el = document.createElement(tag), k, i;
     for (k in a || {}) { var v = a[k]; if (v == null || v === false) continue; if (k === 'text') el.textContent = v; else if (k === 'class') el.className = v; else if (k.slice(0, 2) === 'on') el.addEventListener(k.slice(2), v); else if (k === 'disabled' || k === 'multiple') el[k] = !!v; else el.setAttribute(k, v); }
@@ -228,8 +246,9 @@ var TIMLink = (function () {
   function onReply(m) {
     if (!m.message) return;
     L.unsealJSON(key, m.message).then(function (o) {
-      if (o.t === 'online') { pcSeen = true; paint(); }
+      if (o.t === 'online' && (o.re === nonce || (m.time || 0) >= t0)) { pcSeen = true; paint(); }   // เชื่อเฉพาะคำตอบของรอบนี้ ไม่ใช่ข้อความเก่า
       if (o.t === 'ack') {
+        if (!items.some(function (it) { return it.id === o.id; })) return;   // ตอบรับของภาพจากรอบก่อน — ไม่นับ
         pcSeen = true;
         items.forEach(function (it) { if (it.id === o.id) { it.st = o.ok ? 'done' : 'fail'; it.msg = o.ok ? 'เข้าโปรแกรมแล้ว ✓' : 'PC รับไม่สำเร็จ: ' + (o.err || ''); } });
         paint();
@@ -248,9 +267,10 @@ var TIMLink = (function () {
         'เปิดโปรแกรม “ใบกำกับภาษี → สมุดรายวันจ่าย” บน PC แล้วกด ', h('b', { text: '📱 รับภาพจากมือถือ' }), ' จากนั้นสแกน QR code ด้วยกล้องมือถือ'));
       return;
     }
+    var code = L.pairCode(P.topic);
     var st = conn === 'error' ? ['err', 'ต่อ server ไม่ได้ — ตรวจอินเทอร์เน็ตของมือถือ (กำลังลองใหม่)']
-      : pcSeen ? ['ok', 'เชื่อมกับโปรแกรมบน PC แล้ว — ถ่ายบิลได้เลย']
-      : conn === 'open' ? ['warn', 'ยังไม่พบโปรแกรมบน PC ที่เปิดอยู่ — ถ่ายส่งไว้ได้ ภาพจะรอใน server ประมาณ 3 ชั่วโมง ให้เปิดโปรแกรมบน PC ภายในเวลานั้น']
+      : pcSeen ? ['ok', 'เชื่อมกับโปรแกรมบน PC แล้ว (รหัส ' + code + ') — ถ่ายบิลได้เลย']
+      : conn === 'open' ? ['warn', 'ยังไม่พบโปรแกรมบน PC (รหัส ' + code + ') — ถ้าเปิดโปรแกรมไว้แล้ว ให้กด 📱 รับภาพจากมือถือ บน PC แล้วดูว่ารหัสจับคู่ตรงกันไหม ถ้าไม่ตรงให้สแกน QR บนจอ PC ใหม่ แล้วกด “ส่งใหม่” · ภาพที่ส่งไว้รอใน server ได้ประมาณ 3 ชั่วโมง']
       : ['', 'กำลังเชื่อมต่อ…'];
     app.appendChild(h('div', { class: 'st ' + st[0] }, h('span', { class: 'dot' }), h('span', { text: st[1] })));
     app.appendChild(cam); app.appendChild(lib);
@@ -262,21 +282,21 @@ var TIMLink = (function () {
     items.forEach(function (it) {
       list.appendChild(h('div', { class: 'it ' + it.st }, it.url ? h('img', { src: it.url, alt: '' }) : h('img', { alt: '' }),
         h('div', { class: 't' }, h('b', { text: it.name }), h('div', { class: 's', text: it.msg })),
-        it.st === 'fail' ? h('button', { text: 'ลองใหม่', onclick: function () { it.st = 'wait'; it.msg = 'รอส่ง'; paint(); pump(); } }) : null));
+        (it.st === 'fail' || it.st === 'sent') ? h('button', { text: it.st === 'fail' ? 'ลองใหม่' : 'ส่งใหม่', onclick: function () { it.st = 'wait'; it.msg = 'รอส่ง'; paint(); pump(); } }) : null));
     });
     app.appendChild(list);
     app.appendChild(h('ul', { class: 'tips' },
       h('li', { text: 'ใบกำกับหลายหน้า ถ่ายทีละหน้า — โปรแกรมบน PC จะแยกเป็นทีละใบ' }),
       h('li', { text: 'ใช้หน้านี้ซ้ำได้: กด “แชร์” แล้ว “เพิ่มไปยังหน้าจอโฮม” (iPhone) หรือเมนู ⋮ → “เพิ่มลงในหน้าจอหลัก” (Android)' })));
-    app.appendChild(h('p', { class: 'foot', text: 'ภาพถูกเข้ารหัสในมือถือก่อนส่ง ผ่าน ' + L.cleanRelay(P.relay).replace(/^https?:\/\//, '') + ' ซึ่งเปิดดูภาพไม่ได้ · ถ้า PC สร้าง QR ใหม่ ต้องสแกนใหม่' }));
+    app.appendChild(h('p', { class: 'foot', text: 'ภาพถูกเข้ารหัสในมือถือก่อนส่ง ผ่าน ' + L.cleanRelay(P.relay).replace(/^https?:\/\//, '') + ' ซึ่งเปิดดูภาพไม่ได้ · รหัสจับคู่ ' + L.pairCode(P.topic) + ' · ถ้า PC สร้าง QR ใหม่ ต้องสแกนใหม่' }));
   }
   function start() {
-    P = readPair(); paint();
+    P = readPair(); t0 = Math.floor(Date.now() / 1000) - 2; nonce = Math.random().toString(36).slice(2); paint();
     if (!P) return;
     L.importKey(P.key).then(function (k) {
       key = k;
       sub = L.subscribe(P.relay, P.topic + '-r', Math.floor(Date.now() / 1000) - 30, onReply, function (s) { conn = s === 'open' ? 'open' : s === 'error' ? 'error' : conn; paint(); });
-      return L.sendJSON(P.relay, P.topic, key, { t: 'hello', dev: device(), ts: Date.now() });
+      return L.sendJSON(P.relay, P.topic, key, { t: 'hello', dev: device(), ts: Date.now(), n: nonce });
     }).catch(function (e) { conn = 'error'; paint(); console.warn(e); });
   }
   window.addEventListener('hashchange', function () { if (sub) sub.close(); pcSeen = false; start(); });
