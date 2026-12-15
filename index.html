@@ -199,7 +199,17 @@ var TIMLink = (function () {
   }
   function device() { var u = navigator.userAgent; return /iPhone|iPad|iPod/.test(u) ? 'iPhone/iPad' : /Android/.test(u) ? 'Android' : 'มือถือ'; }
 
-  // ---------- ภาพ: ย่อให้ด้านยาวไม่เกิน 2800 px (เท่าที่ OCR ใช้) แล้วบันทึกเป็น JPEG — แก้ปัญหา HEIC ของ iPhone ไปในตัว ----------
+  /* ---------- ภาพ: ย่อแล้วบันทึกเป็น JPEG ให้ไฟล์เล็กพอที่ server ฟรีรับ (แก้ปัญหา HEIC ของ iPhone ไปในตัว) ----------
+     ระดับ 0 = คมสุด · ถ้า server ตอบ 413 (ภาพใหญ่เกิน หรือพื้นที่ฟรีเต็ม) จะลดระดับแล้วส่งใหม่เอง
+     จำระดับที่ส่งผ่านไว้ 3 ชั่วโมง (เท่าอายุไฟล์บน server) ภาพถัดไปจะไม่ต้องลองขนาดใหญ่ซ้ำ
+     mp = ล้านพิกเซล (คุมทั้งบิล A4 และสลิปยาว) · kb = ขนาดไฟล์สูงสุด */
+  var LEVELS = [{ mp: 4.5, kb: 1200 }, { mp: 3, kb: 700 }, { mp: 2, kb: 400 }, { mp: 1.3, kb: 250 }];
+  var LV_KEY = 'bill-camera.level', LV_TTL = 3 * 3600 * 1000;
+  function getLevel() {
+    try { var o = JSON.parse(localStorage.getItem(LV_KEY) || 'null'); if (o && Date.now() - o.t < LV_TTL) return Math.min(LEVELS.length - 1, Math.max(0, o.lv | 0)); } catch (e) { }
+    return 0;
+  }
+  function setLevel(lv) { try { localStorage.setItem(LV_KEY, JSON.stringify({ lv: lv, t: Date.now() })); } catch (e) { } }
   function loadImage(file) {
     if (self.createImageBitmap) return createImageBitmap(file).catch(function () { return viaImg(file); });
     return viaImg(file);
@@ -212,13 +222,35 @@ var TIMLink = (function () {
       im.src = u;
     });
   }
-  function toJpeg(file) {
+  function mb(n) { return n >= 1048576 ? (n / 1048576).toFixed(1) + ' MB' : Math.round(n / 1024) + ' KB'; }
+  function encode(c, q) { return new Promise(function (res, rej) { c.toBlob(function (b) { b ? res(b) : rej(new Error('แปลงภาพไม่สำเร็จ')); }, 'image/jpeg', q); }); }
+  function toJpeg(file, lv) {
+    var LV = LEVELS[lv] || LEVELS[0], budget = LV.kb * 1024, QS = [0.85, 0.77, 0.68, 0.6];
     return loadImage(file).then(function (im) {
-      var w = im.width || im.naturalWidth, hh = im.height || im.naturalHeight, s = Math.min(1, 2800 / Math.max(w, hh));
-      var c = document.createElement('canvas'); c.width = Math.round(w * s); c.height = Math.round(hh * s);
-      var g = c.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height); g.drawImage(im, 0, 0, c.width, c.height);
-      if (im.close) im.close();
-      return new Promise(function (res, rej) { c.toBlob(function (b) { b ? res(b) : rej(new Error('แปลงภาพไม่สำเร็จ')); }, 'image/jpeg', 0.88); });
+      var w = im.width || im.naturalWidth, hh = im.height || im.naturalHeight, best = null, rounds = 0;
+      // ด้านยาวไม่เกิน 2800 px (เท่าที่ OCR ใช้) และไม่เกินจำนวนพิกเซลของระดับนี้
+      var s = Math.min(1, 2800 / Math.max(w, hh), Math.sqrt(LV.mp * 1e6 / (w * hh)));
+      function draw(sc) {
+        var c = document.createElement('canvas'); c.width = Math.max(1, Math.round(w * sc)); c.height = Math.max(1, Math.round(hh * sc));
+        var g = c.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height); g.drawImage(im, 0, 0, c.width, c.height);
+        return c;
+      }
+      function attempt(sc) {
+        var c = draw(sc), i = 0;
+        function next() {
+          return encode(c, QS[i]).then(function (b) {
+            if (!best || b.size < best.size) best = b;
+            if (b.size <= budget) return b;
+            var px = c.width * c.height, more = ++rounds < 5 && px > 500000;
+            // ใหญ่เกินมาก → ลดพิกเซลทันที (ไม่ต้องไล่ลดคุณภาพทีละขั้น)
+            if (i === 0 && b.size > budget * 2 && more) return attempt(sc * Math.max(0.5, Math.sqrt(budget * 1.3 / b.size)));
+            if (++i < QS.length) return next();
+            return more ? attempt(sc * 0.8) : best;
+          });
+        }
+        return next();
+      }
+      return attempt(s).then(function (b) { if (im.close) im.close(); return b; }, function (e) { if (im.close) im.close(); throw e; });
     });
   }
 
@@ -235,12 +267,22 @@ var TIMLink = (function () {
     if (busy) return;
     var it = items.slice().reverse().filter(function (x) { return x.st === 'wait'; })[0];
     if (!it) return;
-    busy = true; it.st = 'prep'; it.msg = 'กำลังย่อภาพ…'; paint();
-    (it.jpeg ? Promise.resolve(it.jpeg) : toJpeg(it.file).then(function (b) { it.jpeg = b; it.url = URL.createObjectURL(b); return b; }))
-      .then(function (b) { it.st = 'send'; it.msg = 'กำลังส่ง (' + (b.size / 1048576).toFixed(1) + ' MB)…'; paint(); return b.arrayBuffer(); })
+    busy = true; it.st = 'prep'; it.msg = it.level ? 'กำลังย่อภาพให้เล็กลง…' : 'กำลังย่อภาพ…'; paint();
+    if (it.level == null) it.level = getLevel();
+    (it.jpeg ? Promise.resolve(it.jpeg) : toJpeg(it.file, it.level).then(function (b) { if (it.url) URL.revokeObjectURL(it.url); it.jpeg = b; it.url = URL.createObjectURL(b); return b; }))
+      .then(function (b) { it.st = 'send'; it.lastMb = mb(b.size); it.msg = 'กำลังส่ง (' + it.lastMb + ')…'; paint(); return b.arrayBuffer(); })
       .then(function (buf) { return L.sendPhoto(P.relay, P.topic, key, { t: 'photo', id: it.id, name: it.name, ts: Date.now(), dev: device() }, new Uint8Array(buf)); })
-      .then(function () { if (it.st !== 'done') { it.st = 'sent'; it.msg = pcSeen ? 'ส่งแล้ว — รอโปรแกรมบน PC รับ…' : 'ส่งแล้ว — จะเข้าโปรแกรมเมื่อเปิดโปรแกรมบน PC'; } },
-        function (e) { it.st = 'fail'; it.msg = e.message; if (e.relayStatus === 429) setTimeout(function () { if (it.st === 'fail') { it.st = 'wait'; pump(); } }, 15000); })
+      .then(function () {
+        if (it.level) setLevel(it.level);   // ระดับนี้ server รับ → ภาพถัดไปเริ่มที่ระดับนี้เลย
+        if (it.st !== 'done') { it.st = 'sent'; it.msg = (pcSeen ? 'ส่งแล้ว — รอโปรแกรมบน PC รับ…' : 'ส่งแล้ว — จะเข้าโปรแกรมเมื่อเปิดโปรแกรมบน PC') + ' (' + mb(it.jpeg.size) + ')'; }
+      }, function (e) {
+        if (e.relayStatus === 413 && it.level < LEVELS.length - 1) {   // ใหญ่เกิน → ย่อเล็กลงแล้วส่งใหม่เอง
+          it.level++; it.jpeg = null; it.st = 'wait'; it.msg = 'server ไม่รับขนาด ' + it.lastMb + ' — กำลังย่อเล็กลงแล้วส่งใหม่…'; return;
+        }
+        it.st = 'fail';
+        it.msg = e.relayStatus === 413 ? 'server ยังไม่รับแม้ย่อเล็กสุดแล้ว — พื้นที่ฟรีของ server อาจเต็ม (ภาพเก่าหมดอายุใน 3 ชม.) รอสักพักแล้วกด “ลองใหม่”' : e.message;
+        if (e.relayStatus === 429) setTimeout(function () { if (it.st === 'fail') { it.st = 'wait'; pump(); } }, 15000);
+      })
       .then(function () { busy = false; paint(); pump(); });
   }
   function onReply(m) {
@@ -250,7 +292,7 @@ var TIMLink = (function () {
       if (o.t === 'ack') {
         if (!items.some(function (it) { return it.id === o.id; })) return;   // ตอบรับของภาพจากรอบก่อน — ไม่นับ
         pcSeen = true;
-        items.forEach(function (it) { if (it.id === o.id) { it.st = o.ok ? 'done' : 'fail'; it.msg = o.ok ? 'เข้าโปรแกรมแล้ว ✓' : 'PC รับไม่สำเร็จ: ' + (o.err || ''); } });
+        items.forEach(function (it) { if (it.id === o.id) { it.st = o.ok ? 'done' : 'fail'; it.msg = o.ok ? 'เข้าโปรแกรมแล้ว ✓' + (it.jpeg ? ' (' + mb(it.jpeg.size) + ')' : '') : 'PC รับไม่สำเร็จ: ' + (o.err || ''); } });
         paint();
       }
     }).catch(function () { });
