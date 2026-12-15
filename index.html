@@ -172,10 +172,83 @@ var TIMLink = (function () {
       return r.arrayBuffer();
     }).then(function (b) { return new Uint8Array(b); });
   }
+  /* ---------- ส่งตรงมือถือ → PC (WebRTC data channel) ----------
+     ntfy ใช้แค่ส่งข้อความนัดเชื่อมต่อ (ข้อความเล็ก) ภาพวิ่งตรงระหว่างเครื่อง ไม่ใช้พื้นที่ไฟล์ของ server
+     STUN ของ Google/Cloudflare ใช้หาเส้นทางเท่านั้น (เห็นแค่ IP ไม่เห็นข้อมูล) */
+  var ICE = [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun.cloudflare.com:3478'] }];
+  function rtcOK() { return !!self.RTCPeerConnection; }
+  function newPeer() { return new RTCPeerConnection({ iceServers: self.__ML_ICE || ICE }); }
+  function gather(pc, ms) {   // รอรวบรวมเส้นทาง (ICE) ครบ หรือหมดเวลา แล้วคืน SDP ทั้งก้อน
+    return new Promise(function (res) {
+      var t = setTimeout(done, ms || 3000), fin = false;
+      function done() { if (fin) return; fin = true; clearTimeout(t); pc.removeEventListener('icegatheringstatechange', chk); res(pc.localDescription.sdp); }
+      function chk() { if (pc.iceGatheringState === 'complete') done(); }
+      pc.addEventListener('icegatheringstatechange', chk); chk();
+    });
+  }
+  /* ข้อความยาว (SDP) แบ่งเป็นหลายข้อความ ให้แต่ละข้อความไม่เกิน 4096 ไบต์ของ ntfy (ไม่งั้นจะกลายเป็นไฟล์แนบ) · ใช้กับข้อความ ASCII */
+  var PART = 2400;
+  function sendBig(relay, topic, key, obj) {
+    var s = JSON.stringify(obj);
+    if (s.length <= PART) return sendJSON(relay, topic, key, obj);
+    var g = b64u(rand(6)), n = Math.ceil(s.length / PART), p = Promise.resolve();
+    for (var i = 0; i < n; i++) (function (i) { p = p.then(function () { return sendJSON(relay, topic, key, { t: 'part', g: g, i: i, n: n, s: s.slice(i * PART, (i + 1) * PART) }); }); })(i);
+    return p;
+  }
+  function partJoiner() {   // คืน obj เต็มเมื่อได้ครบทุกส่วน · ยังไม่ครบคืน null · ข้อความทั่วไปคืนตามเดิม
+    var g = {};
+    return function (o) {
+      if (!o || o.t !== 'part') return o;
+      var x = g[o.g] || (g[o.g] = { n: o.n, got: 0, a: [] });
+      if (x.a[o.i] == null) { x.a[o.i] = o.s; x.got++; }
+      if (x.got < x.n) return null;
+      delete g[o.g];
+      try { return JSON.parse(x.a.join('')); } catch (e) { return null; }
+    };
+  }
+  /* ส่งไฟล์ผ่าน data channel: {begin} → ก้อนละ 16 KB → {end} · คุมคิวไม่ให้ค้างเกิน 1 MB */
+  function sendOverChannel(dc, id, u8) {
+    return new Promise(function (res, rej) {
+      var CH = 16384, off = 0;
+      dc.bufferedAmountLowThreshold = 262144;
+      function cleanup() { dc.removeEventListener('bufferedamountlow', out); dc.removeEventListener('close', lost); }
+      function lost() { cleanup(); rej(new Error('การเชื่อมต่อตรงหลุด')); }
+      function out() {
+        try {
+          while (off < u8.length) {
+            if (dc.bufferedAmount > 1048576) return;
+            dc.send(u8.slice(off, off + CH)); off += CH;
+          }
+          dc.send(JSON.stringify({ t: 'end', id: id })); cleanup(); res();
+        } catch (e) { cleanup(); rej(e); }
+      }
+      dc.addEventListener('bufferedamountlow', out); dc.addEventListener('close', lost);
+      try { dc.send(JSON.stringify({ t: 'begin', id: id, size: u8.length })); } catch (e) { cleanup(); return rej(e); }
+      out();
+    });
+  }
+  function channelReceiver(onFile, onJSON) {   // onFile(id, u8) เมื่อได้ไฟล์ครบ · onJSON(obj) ข้อความอื่น
+    var cur = null;
+    return function (ev) {
+      var d = ev.data;
+      if (typeof d === 'string') {
+        var o; try { o = JSON.parse(d); } catch (e) { return; }
+        if (o.t === 'begin') cur = { id: o.id, size: o.size, parts: [], got: 0 };
+        else if (o.t === 'end' && cur && cur.id === o.id) {
+          var u8 = new Uint8Array(cur.got), off = 0, c = cur; cur = null;
+          c.parts.forEach(function (p) { u8.set(p, off); off += p.length; });
+          onFile(c.id, u8);
+        } else if (onJSON) onJSON(o);
+        return;
+      }
+      if (cur) { var b = new Uint8Array(d); cur.parts.push(b); cur.got += b.length; }
+    };
+  }
   return {
     DEFAULT_RELAY: DEFAULT_RELAY, newPair: newPair, validPair: validPair, cleanRelay: cleanRelay, importKey: importKey,
     seal: seal, unseal: unseal, packPhoto: packPhoto, unpackPhoto: unpackPhoto, sealJSON: sealJSON, unsealJSON: unsealJSON,
-    post: post, sendJSON: sendJSON, sendPhoto: sendPhoto, subscribe: subscribe, fetchAttachment: fetchAttachment, pairCode: pairCode, b64u: b64u, unb64u: unb64u
+    post: post, sendJSON: sendJSON, sendPhoto: sendPhoto, subscribe: subscribe, fetchAttachment: fetchAttachment, pairCode: pairCode, b64u: b64u, unb64u: unb64u,
+    rtcOK: rtcOK, newPeer: newPeer, gather: gather, sendBig: sendBig, partJoiner: partJoiner, sendOverChannel: sendOverChannel, channelReceiver: channelReceiver
   };
 })();
 </script>
@@ -183,7 +256,7 @@ var TIMLink = (function () {
 (function () {
   'use strict';
   var L = TIMLink, LS = 'bill-camera.pair', app = document.getElementById('app');
-  var t0 = 0, nonce = '', P = null, key = null, sub = null, pcSeen = false, items = [], seq = 0, busy = false;
+  var t0 = 0, nonce = '', P = null, key = null, sub = null, pcSeen = false, items = [], seq = 0, busy = false, join = L.partJoiner();
   function h(tag, a) {
     var el = document.createElement(tag), k, i;
     for (k in a || {}) { var v = a[k]; if (v == null || v === false) continue; if (k === 'text') el.textContent = v; else if (k === 'class') el.className = v; else if (k.slice(0, 2) === 'on') el.addEventListener(k.slice(2), v); else if (k === 'disabled' || k === 'multiple') el[k] = !!v; else el.setAttribute(k, v); }
@@ -263,38 +336,103 @@ var TIMLink = (function () {
     });
     paint(); pump();
   }
+  function getJpeg(it, lv) {
+    if (it.jpeg && it.jlv === lv) return Promise.resolve(it.jpeg);
+    return toJpeg(it.file, lv).then(function (b) { if (it.url) URL.revokeObjectURL(it.url); it.jpeg = b; it.jlv = lv; it.url = URL.createObjectURL(b); return b; });
+  }
+  function photoMeta(it) { return { t: 'photo', id: it.id, name: it.name, ts: Date.now(), dev: device() }; }
+
+  // ---------- ส่งตรงถึง PC (WebRTC) — ใช้เมื่อ PC เปิดอยู่ · ไม่ใช้พื้นที่ไฟล์ของ server ----------
+  var D = { pc: null, dc: null, p: null, sid: '', wait: null, failT: 0 };
+  function directClose() {
+    var pc = D.pc, dc = D.dc;
+    D.pc = D.dc = D.p = D.wait = null; D.sid = '';
+    try { if (dc) dc.close(); if (pc) pc.close(); } catch (e) { }
+  }
+  function directOpen() {
+    if (D.dc && D.dc.readyState === 'open') return Promise.resolve(D.dc);
+    if (D.p) return D.p;
+    directClose();
+    var pc = L.newPeer(), dc = pc.createDataChannel('bill', { ordered: true }), sid = L.b64u(crypto.getRandomValues(new Uint8Array(6)));
+    dc.binaryType = 'arraybuffer';
+    D.pc = pc; D.dc = dc; D.sid = sid;
+    dc.onmessage = function (ev) { if (typeof ev.data === 'string') { try { onAck(JSON.parse(ev.data)); } catch (e) { } } };
+    dc.onclose = function () { if (D.dc === dc) directClose(); };
+    var p = pc.createOffer().then(function (o) { return pc.setLocalDescription(o); })
+      .then(function () { return L.gather(pc, 3000); })
+      .then(function (sdp) {
+        var answered = new Promise(function (res, rej) { D.wait = res; setTimeout(function () { rej(new Error('PC ไม่ตอบ')); }, self.__ML_RTC_WAIT || 20000); });
+        return L.sendBig(P.relay, P.topic, key, { t: 'rtc-offer', sid: sid, sdp: sdp, ts: Date.now() }).then(function () { return answered; });
+      })
+      .then(function (sdp) { return pc.setRemoteDescription({ type: 'answer', sdp: sdp }); })
+      .then(function () {
+        return new Promise(function (res, rej) {
+          if (dc.readyState === 'open') return res(dc);
+          var t = setTimeout(function () { rej(new Error('ต่อตรงไม่สำเร็จ')); }, self.__ML_RTC_WAIT || 15000);
+          dc.onopen = function () { clearTimeout(t); res(dc); };
+        });
+      })
+      .then(function (dc) { if (D.pc === pc) D.p = null; return dc; },
+        function (e) { if (D.pc === pc) directClose(); D.failT = Date.now(); throw e; });
+    D.p = p;
+    return p;
+  }
+  function viaDirect(it) {
+    it.st = 'send'; it.msg = 'กำลังต่อตรงถึง PC…'; paint();
+    return directOpen().then(function (dc) {
+      return getJpeg(it, 0).then(function (b) {
+        it.lastMb = mb(b.size); it.msg = 'กำลังส่งตรงถึง PC (' + it.lastMb + ')…'; paint();
+        return b.arrayBuffer();
+      }).then(function (buf) { return L.seal(key, L.packPhoto(photoMeta(it), new Uint8Array(buf))); })
+        .then(function (u8) { return L.sendOverChannel(dc, it.id, u8); })
+        .then(function () { return 'direct'; });
+    });
+  }
+  function viaRelay(it) {
+    it.st = 'prep'; it.msg = it.level ? 'กำลังย่อภาพให้เล็กลง…' : 'กำลังย่อภาพ…'; paint();
+    return getJpeg(it, it.level)
+      .then(function (b) { it.st = 'send'; it.lastMb = mb(b.size); it.msg = 'กำลังส่ง (' + it.lastMb + ')…'; paint(); return b.arrayBuffer(); })
+      .then(function (buf) { return L.sendPhoto(P.relay, P.topic, key, photoMeta(it), new Uint8Array(buf)); })
+      .then(function () { if (it.level) setLevel(it.level); return 'relay'; });   // ระดับนี้ server รับ → ภาพถัดไปเริ่มที่ระดับนี้เลย
+  }
   function pump() {
     if (busy) return;
     var it = items.slice().reverse().filter(function (x) { return x.st === 'wait'; })[0];
     if (!it) return;
-    busy = true; it.st = 'prep'; it.msg = it.level ? 'กำลังย่อภาพให้เล็กลง…' : 'กำลังย่อภาพ…'; paint();
+    busy = true;
     if (it.level == null) it.level = getLevel();
-    (it.jpeg ? Promise.resolve(it.jpeg) : toJpeg(it.file, it.level).then(function (b) { if (it.url) URL.revokeObjectURL(it.url); it.jpeg = b; it.url = URL.createObjectURL(b); return b; }))
-      .then(function (b) { it.st = 'send'; it.lastMb = mb(b.size); it.msg = 'กำลังส่ง (' + it.lastMb + ')…'; paint(); return b.arrayBuffer(); })
-      .then(function (buf) { return L.sendPhoto(P.relay, P.topic, key, { t: 'photo', id: it.id, name: it.name, ts: Date.now(), dev: device() }, new Uint8Array(buf)); })
-      .then(function () {
-        if (it.level) setLevel(it.level);   // ระดับนี้ server รับ → ภาพถัดไปเริ่มที่ระดับนี้เลย
-        if (it.st !== 'done') { it.st = 'sent'; it.msg = (pcSeen ? 'ส่งแล้ว — รอโปรแกรมบน PC รับ…' : 'ส่งแล้ว — จะเข้าโปรแกรมเมื่อเปิดโปรแกรมบน PC') + ' (' + mb(it.jpeg.size) + ')'; }
+    var direct = pcSeen && !it.noDirect && L.rtcOK() && Date.now() - D.failT > 60000;
+    (direct ? viaDirect(it).catch(function (e) { console.warn('direct', e); it.noDirect = true; return viaRelay(it); }) : viaRelay(it))
+      .then(function (how) {
+        if (it.st === 'done') return;
+        it.st = 'sent';
+        it.msg = (how === 'direct' ? 'ส่งตรงถึง PC แล้ว — รอ PC รับ…' : pcSeen ? 'ส่งแล้ว — รอโปรแกรมบน PC รับ…' : 'ส่งแล้ว — จะเข้าโปรแกรมเมื่อเปิดโปรแกรมบน PC') + ' (' + mb(it.jpeg.size) + ')';
       }, function (e) {
         if (e.relayStatus === 413 && it.level < LEVELS.length - 1) {   // ใหญ่เกิน → ย่อเล็กลงแล้วส่งใหม่เอง
-          it.level++; it.jpeg = null; it.st = 'wait'; it.msg = 'server ไม่รับขนาด ' + it.lastMb + ' — กำลังย่อเล็กลงแล้วส่งใหม่…'; return;
+          it.level++; it.st = 'wait'; it.msg = 'server ไม่รับขนาด ' + it.lastMb + ' — กำลังย่อเล็กลงแล้วส่งใหม่…'; return;
         }
         it.st = 'fail';
-        it.msg = e.relayStatus === 413 ? 'server ยังไม่รับแม้ย่อเล็กสุดแล้ว — พื้นที่ฟรีของ server อาจเต็ม (ภาพเก่าหมดอายุใน 3 ชม.) รอสักพักแล้วกด “ลองใหม่”' : e.message;
+        it.msg = e.relayStatus !== 413 ? e.message
+          : !pcSeen && L.rtcOK() ? 'server ไม่รับไฟล์ภาพ (พื้นที่ฟรีเต็ม) — เปิดโปรแกรมบน PC ค้างไว้ แล้วกด “ลองใหม่” ระบบจะส่งตรงถึง PC แทน'
+          : 'server ไม่รับไฟล์ภาพ และส่งตรงถึง PC ไม่สำเร็จ — ลองต่อ Wi-Fi วงเดียวกับ PC แล้วกด “ลองใหม่”';
         if (e.relayStatus === 429) setTimeout(function () { if (it.st === 'fail') { it.st = 'wait'; pump(); } }, 15000);
       })
       .then(function () { busy = false; paint(); pump(); });
   }
+  function onAck(o) {
+    if (!o || o.t !== 'ack') return;
+    if (!items.some(function (it) { return it.id === o.id; })) return;   // ตอบรับของภาพจากรอบก่อน — ไม่นับ
+    pcSeen = true;
+    items.forEach(function (it) { if (it.id === o.id) { it.st = o.ok ? 'done' : 'fail'; it.msg = o.ok ? 'เข้าโปรแกรมแล้ว ✓' + (it.jpeg ? ' (' + mb(it.jpeg.size) + ')' : '') : 'PC รับไม่สำเร็จ: ' + (o.err || ''); } });
+    paint();
+  }
   function onReply(m) {
     if (!m.message) return;
     L.unsealJSON(key, m.message).then(function (o) {
+      o = join(o); if (!o) return;
       if (o.t === 'online' && (o.re === nonce || (m.time || 0) >= t0)) { pcSeen = true; paint(); }   // เชื่อเฉพาะคำตอบของรอบนี้ ไม่ใช่ข้อความเก่า
-      if (o.t === 'ack') {
-        if (!items.some(function (it) { return it.id === o.id; })) return;   // ตอบรับของภาพจากรอบก่อน — ไม่นับ
-        pcSeen = true;
-        items.forEach(function (it) { if (it.id === o.id) { it.st = o.ok ? 'done' : 'fail'; it.msg = o.ok ? 'เข้าโปรแกรมแล้ว ✓' + (it.jpeg ? ' (' + mb(it.jpeg.size) + ')' : '') : 'PC รับไม่สำเร็จ: ' + (o.err || ''); } });
-        paint();
-      }
+      if (o.t === 'rtc-answer' && o.sid === D.sid && D.wait) { var w = D.wait; D.wait = null; w(o.sdp); }
+      if (o.t === 'ack') onAck(o);
     }).catch(function () { });
   }
 
@@ -324,13 +462,13 @@ var TIMLink = (function () {
     items.forEach(function (it) {
       list.appendChild(h('div', { class: 'it ' + it.st }, it.url ? h('img', { src: it.url, alt: '' }) : h('img', { alt: '' }),
         h('div', { class: 't' }, h('b', { text: it.name }), h('div', { class: 's', text: it.msg })),
-        (it.st === 'fail' || it.st === 'sent') ? h('button', { text: it.st === 'fail' ? 'ลองใหม่' : 'ส่งใหม่', onclick: function () { it.st = 'wait'; it.msg = 'รอส่ง'; paint(); pump(); } }) : null));
+        (it.st === 'fail' || it.st === 'sent') ? h('button', { text: it.st === 'fail' ? 'ลองใหม่' : 'ส่งใหม่', onclick: function () { it.st = 'wait'; it.msg = 'รอส่ง'; it.noDirect = false; D.failT = 0; paint(); pump(); } }) : null));
     });
     app.appendChild(list);
     app.appendChild(h('ul', { class: 'tips' },
       h('li', { text: 'ใบกำกับหลายหน้า ถ่ายทีละหน้า — โปรแกรมบน PC จะแยกเป็นทีละใบ' }),
       h('li', { text: 'ใช้หน้านี้ซ้ำได้: กด “แชร์” แล้ว “เพิ่มไปยังหน้าจอโฮม” (iPhone) หรือเมนู ⋮ → “เพิ่มลงในหน้าจอหลัก” (Android)' })));
-    app.appendChild(h('p', { class: 'foot', text: 'ภาพถูกเข้ารหัสในมือถือก่อนส่ง ผ่าน ' + L.cleanRelay(P.relay).replace(/^https?:\/\//, '') + ' ซึ่งเปิดดูภาพไม่ได้ · รหัสจับคู่ ' + L.pairCode(P.topic) + ' · ถ้า PC สร้าง QR ใหม่ ต้องสแกนใหม่' }));
+    app.appendChild(h('p', { class: 'foot', text: 'ภาพถูกเข้ารหัสในมือถือก่อนส่ง — ถ้า PC เปิดอยู่จะส่งตรงถึง PC ไม่เช่นนั้นส่งผ่าน ' + L.cleanRelay(P.relay).replace(/^https?:\/\//, '') + ' ซึ่งเปิดดูภาพไม่ได้ · รหัสจับคู่ ' + L.pairCode(P.topic) + ' · ถ้า PC สร้าง QR ใหม่ ต้องสแกนใหม่' }));
   }
   function start() {
     P = readPair(); t0 = Math.floor(Date.now() / 1000) - 2; nonce = Math.random().toString(36).slice(2); paint();
