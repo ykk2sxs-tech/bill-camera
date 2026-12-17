@@ -252,10 +252,90 @@ var TIMLink = (function () {
   };
 })();
 </script>
+<script>/* peerlink.js — นัดเชื่อมต่อมือถือ ↔ PC ผ่าน PeerJS server (ค่าตั้งต้น 0.peerjs.com) ใช้ร่วมกันทั้งฝั่ง PC และหน้าเว็บมือถือ
+   - server ใช้แค่ส่ง offer / answer ของ WebRTC ระหว่างสองเครื่อง ภาพวิ่งตรงจากมือถือถึง PC (data channel)
+     ถ้าต่อตรงไม่ได้ (เช่น เน็ตมือถือบางเครือข่าย) WebRTC จะส่งผ่าน TURN ของ PeerJS ซึ่งเห็นแต่ข้อมูลที่เข้ารหัส
+   - server รับเฉพาะข้อความที่มีคำอธิบายการเชื่อมต่อ (SDP) จริง จึงส่งแบบรวบรวมเส้นทางครบในครั้งเดียว (ไม่ทยอยส่ง)
+   - ข้อความนัดเชื่อมต่อแนบรหัสยืนยันที่เข้ารหัสด้วยกุญแจใน QR (TIMLink.sealJSON): PC ตอบเฉพาะมือถือที่มีกุญแจ
+   - ภาพยังเข้ารหัส AES-GCM ด้วยกุญแจใน QR ก่อนส่ง (TIMLink.seal) — server และ TURN เปิดดูภาพไม่ได้
+   ต้องโหลด mlink.js (TIMLink) ก่อน */
+var TIPeer = (function () {
+  'use strict';
+  var DEFAULT_SERVER = '0.peerjs.com';
+  var VERSION = '1.5.5';   // รุ่นของ client PeerJS ที่ server รู้จัก (โปรโตคอลเดียวกัน)
+  var ICE = [
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: ['turn:eu-0.turn.peerjs.com:3478', 'turn:us-0.turn.peerjs.com:3478'], username: 'peerjs', credential: 'peerjsp' }
+  ];
+  var AN = 'abcdefghijklmnopqrstuvwxyz0123456789';
+  function rid(n) {
+    var a = crypto.getRandomValues(new Uint8Array(n)), s = '';
+    for (var i = 0; i < n; i++) s += AN[a[i] % 36];
+    return s;
+  }
+  /** ชื่อเครื่อง server (host หรือ host:port) — ไม่รับ path หรือ scheme อื่น */
+  function cleanServer(s) {
+    s = String(s || '').trim().replace(/^(wss?|https?):\/\//i, '').replace(/\/.*$/, '');
+    return /^[a-z0-9.-]+(:\d{1,5})?$/i.test(s) ? s.toLowerCase() : DEFAULT_SERVER;
+  }
+  /** รหัสของ PC ใน server: มาจาก topic ใน QR (สุ่ม 18 ไบต์) ตัวอักษรและตัวเลขล้วน */
+  function pcId(topic) { return 'tipc' + String(topic || '').slice(4).replace(/[^A-Za-z0-9]/g, ''); }
+  function phoneId() { return 'tiph' + rid(20); }
+  /* ต่อ server ด้วยรหัส id · on.open() · on.message({type, src, payload}) · on.closed(why)
+     why: 'taken' = มีหน้าต่างอื่นใช้รหัสนี้อยู่, 'network' = หลุด/ต่อไม่ได้, ข้อความอื่น = server แจ้ง */
+  function connect(server, id, on) {
+    var ws, hb = 0, done = false, opened = false;
+    function finish(why) {
+      if (done) return;
+      done = true; clearInterval(hb);
+      try { ws.close(); } catch (e) { }
+      if (on.closed) on.closed(why);
+    }
+    try {
+      ws = new WebSocket('wss://' + cleanServer(server) + '/peerjs?key=peerjs&id=' + encodeURIComponent(id) + '&token=' + rid(10) + '&version=' + VERSION);
+    } catch (e) {
+      setTimeout(function () { finish('network'); }, 0);
+      return { send: function () { return false; }, close: function () { done = true; } };
+    }
+    ws.onmessage = function (ev) {
+      var m; try { m = JSON.parse(ev.data); } catch (e) { return; }
+      if (m.type === 'OPEN') {
+        opened = true;
+        hb = setInterval(function () { if (ws.readyState === 1) ws.send('{"type":"HEARTBEAT"}'); }, 5000);
+        if (on.open) on.open();
+      } else if (m.type === 'ID-TAKEN') finish('taken');
+      else if (m.type === 'INVALID-KEY' || m.type === 'ERROR') finish((m.payload && m.payload.msg) || m.type);
+      else if (on.message) on.message(m);
+    };
+    ws.onclose = function () { finish('network'); };
+    ws.onerror = function () { };
+    return {
+      send: function (type, dst, payload) {
+        if (done || ws.readyState !== 1) return false;
+        ws.send(JSON.stringify({ type: type, dst: dst, payload: payload }));
+        return true;
+      },
+      close: function () { done = true; clearInterval(hb); try { ws.close(); } catch (e) { } }
+    };
+  }
+  function rtcOK() { return !!(self.RTCPeerConnection && self.WebSocket); }
+  function newPeer() { return new RTCPeerConnection({ iceServers: self.__PL_ICE || ICE }); }
+  /* รูปแบบข้อความเดียวกับ client PeerJS (server ตรวจว่ามี SDP จริง) · metadata.s = ข้อความเข้ารหัสของเรา */
+  function offer(conn, dst, sdp, sealed) {
+    var cid = 'dc_' + rid(12);
+    var ok = conn.send('OFFER', dst, { sdp: { type: 'offer', sdp: sdp }, type: 'data', connectionId: cid, label: 'bill', reliable: true, serialization: 'raw', browser: 'chrome', metadata: { s: sealed } });
+    return ok ? cid : '';
+  }
+  function answer(conn, dst, cid, sdp) {
+    return conn.send('ANSWER', dst, { sdp: { type: 'answer', sdp: sdp }, type: 'data', connectionId: cid, browser: 'chrome' });
+  }
+  return { DEFAULT_SERVER: DEFAULT_SERVER, cleanServer: cleanServer, pcId: pcId, phoneId: phoneId, connect: connect, rtcOK: rtcOK, newPeer: newPeer, offer: offer, answer: answer };
+})();
+</script>
 <script>
 (function () {
   'use strict';
-  var L = TIMLink, LS = 'bill-camera.pair', app = document.getElementById('app');
+  var L = TIMLink, PL = TIPeer, LS = 'bill-camera.pair', app = document.getElementById('app');
   var t0 = 0, nonce = '', P = null, key = null, sub = null, pcSeen = false, items = [], seq = 0, busy = false, join = L.partJoiner();
   function h(tag, a) {
     var el = document.createElement(tag), k, i;
@@ -265,7 +345,7 @@ var TIMLink = (function () {
   }
   function readPair() {
     var q = {}; location.hash.replace(/^#/, '').split('&').forEach(function (kv) { var i = kv.indexOf('='); if (i > 0) q[kv.slice(0, i)] = decodeURIComponent(kv.slice(i + 1)); });
-    var p = q.t ? { topic: q.t, key: q.k, relay: q.r || '' } : null;
+    var p = q.t ? { topic: q.t, key: q.k, relay: q.r || '', mode: q.m === 'peer' ? 'peer' : '', server: q.s || '' } : null;
     if (p && L.validPair(p)) { try { localStorage.setItem(LS, JSON.stringify(p)); } catch (e) { } return p; }
     try { p = JSON.parse(localStorage.getItem(LS) || 'null'); } catch (e) { p = null; }
     return L.validPair(p) ? p : null;
@@ -353,14 +433,27 @@ var TIMLink = (function () {
     if (D.dc && D.dc.readyState === 'open') return Promise.resolve(D.dc);
     if (D.p) return D.p;
     directClose();
-    var pc = L.newPeer(), dc = pc.createDataChannel('bill', { ordered: true }), sid = L.b64u(crypto.getRandomValues(new Uint8Array(6)));
+    var pc = isPeer() ? PL.newPeer() : L.newPeer(), dc = pc.createDataChannel('bill', { ordered: true }), sid = L.b64u(crypto.getRandomValues(new Uint8Array(6)));
     dc.binaryType = 'arraybuffer';
     D.pc = pc; D.dc = dc; D.sid = sid;
-    dc.onmessage = function (ev) { if (typeof ev.data === 'string') { try { onAck(JSON.parse(ev.data)); } catch (e) { } } };
-    dc.onclose = function () { if (D.dc === dc) directClose(); };
+    dc.onmessage = function (ev) {
+      if (typeof ev.data !== 'string') return;
+      var o; try { o = JSON.parse(ev.data); } catch (e) { return; }
+      if (o.t === 'online' && o.s) {   // PC พิสูจน์ว่าถือกุญแจเดียวกัน
+        L.unsealJSON(key, o.s).then(function (x) { if (x && x.t === 'online' && D.dc === dc) { pcSeen = true; nopc = false; paint(); pump(); } }, function () { });
+        return;
+      }
+      onAck(o);
+    };
+    dc.onclose = function () {
+      if (D.dc !== dc) return;
+      directClose();
+      if (isPeer()) { pcSeen = false; paint(); clearTimeout(S.t); S.t = setTimeout(findPc, 3000); }
+    };
     var p = pc.createOffer().then(function (o) { return pc.setLocalDescription(o); })
       .then(function () { return L.gather(pc, 3000); })
       .then(function (sdp) {
+        if (isPeer()) return peerOffer(sdp, sid);
         var answered = new Promise(function (res, rej) { D.wait = res; setTimeout(function () { rej(new Error('PC ไม่ตอบ')); }, self.__ML_RTC_WAIT || 20000); });
         return L.sendBig(P.relay, P.topic, key, { t: 'rtc-offer', sid: sid, sdp: sdp, ts: Date.now() }).then(function () { return answered; });
       })
@@ -377,6 +470,57 @@ var TIMLink = (function () {
     D.p = p;
     return p;
   }
+  // ---------- โหมด PeerJS: นัดเชื่อมต่อผ่าน server ของ PeerJS แล้วส่งตรงถึง PC ----------
+  var S = { sock: null, open: false, wait: 2000, t: 0, retryT: 0, answer: null }, nopc = false;
+  function isPeer() { return !!(P && P.mode === 'peer'); }
+  function peerConnect() {
+    clearTimeout(S.retryT);
+    if (S.sock || !isPeer()) return;
+    var sock = PL.connect(P.server, PL.phoneId(), {
+      open: function () {
+        if (S.sock !== sock) return;
+        S.open = true; S.wait = 2000; conn = 'open'; paint(); findPc();
+      },
+      message: function (m) {
+        if (S.sock !== sock || m.src !== PL.pcId(P.topic) || !S.answer) return;
+        var a = S.answer;
+        if (m.type === 'ANSWER' && m.payload && m.payload.connectionId === a.cid && m.payload.sdp) { S.answer = null; a.res(m.payload.sdp.sdp); }
+        else if (m.type === 'EXPIRE') { S.answer = null; var e = new Error('ยังไม่พบโปรแกรมบน PC'); e.nopc = true; a.rej(e); }
+      },
+      closed: function () {
+        if (S.sock !== sock) return;
+        S.sock = null; S.open = false; conn = 'error'; paint();
+        if (S.answer) { var a = S.answer; S.answer = null; a.rej(new Error('ต่อ server นัดเชื่อมต่อไม่ได้')); }
+        S.retryT = setTimeout(peerConnect, S.wait); S.wait = Math.min(S.wait * 2, 30000);
+      }
+    });
+    S.sock = sock;
+  }
+  function peerOffer(sdp, sid) {
+    return L.sealJSON(key, { t: 'hello', dev: device(), sid: sid, ts: Date.now() }).then(function (sealed) {
+      if (!S.sock || !S.open) throw new Error('ยังต่อ server นัดเชื่อมต่อไม่ได้');
+      return new Promise(function (res, rej) {
+        var cid = PL.offer(S.sock, PL.pcId(P.topic), sdp, sealed);
+        if (!cid) return rej(new Error('ส่งคำขอเชื่อมต่อไม่ได้'));
+        S.answer = { cid: cid, res: res, rej: rej };
+        setTimeout(function () { if (S.answer && S.answer.cid === cid) { S.answer = null; rej(new Error('PC ไม่ตอบ')); } }, self.__PL_WAIT || 12000);
+      });
+    });
+  }
+  /* หา PC: ต่อตรงทันทีที่เปิดหน้า (จะได้รู้ว่า PC เปิดอยู่ไหม) · ไม่พบ → ลองใหม่ทุก 8 วินาทีขณะเปิดหน้านี้อยู่ */
+  function findPc() {
+    clearTimeout(S.t);
+    if (!isPeer() || !key || !S.open || (D.dc && D.dc.readyState === 'open')) return;
+    directOpen().then(function () { paint(); }, function (e) {
+      nopc = !!e.nopc;
+      if (!e.nopc) console.warn('direct', e);
+      items.forEach(function (it) { if (it.st === 'wait') it.msg = e.nopc ? 'รอโปรแกรมบน PC — เปิดหน้า “นำเข้าบิล” บน PC ค้างไว้' : 'ต่อตรงถึง PC ไม่สำเร็จ — กำลังลองใหม่'; });
+      paint();
+      S.t = setTimeout(function () { if (document.visibilityState !== 'hidden') findPc(); }, e.nopc ? 8000 : 5000);
+    });
+  }
+  document.addEventListener('visibilitychange', function () { if (document.visibilityState === 'visible' && isPeer()) findPc(); });
+
   function viaDirect(it) {
     it.st = 'send'; it.msg = 'กำลังต่อตรงถึง PC…'; paint();
     return directOpen().then(function (dc) {
@@ -399,10 +543,15 @@ var TIMLink = (function () {
     if (busy) return;
     var it = items.slice().reverse().filter(function (x) { return x.st === 'wait'; })[0];
     if (!it) return;
+    if (isPeer() && !(pcSeen && D.dc && D.dc.readyState === 'open')) {
+      if (it.msg === 'รอส่ง') { it.msg = nopc ? 'รอโปรแกรมบน PC — เปิดหน้า “นำเข้าบิล” บน PC ค้างไว้' : 'กำลังเชื่อมกับ PC…'; paint(); }
+      if (!D.p) findPc();
+      return;
+    }
     busy = true;
     if (it.level == null) it.level = getLevel();
     var direct = pcSeen && !it.noDirect && L.rtcOK() && Date.now() - D.failT > 60000;
-    (direct ? viaDirect(it).catch(function (e) { console.warn('direct', e); it.noDirect = true; return viaRelay(it); }) : viaRelay(it))
+    (isPeer() ? viaDirect(it) : direct ? viaDirect(it).catch(function (e) { console.warn('direct', e); it.noDirect = true; return viaRelay(it); }) : viaRelay(it))
       .then(function (how) {
         if (it.st === 'done') return;
         it.st = 'sent';
@@ -449,6 +598,7 @@ var TIMLink = (function () {
     }
     var code = L.pairCode(P.topic);
     var st = conn === 'error' ? ['err', 'ต่อ server ไม่ได้ — ตรวจอินเทอร์เน็ตของมือถือ (กำลังลองใหม่)']
+      : isPeer() && !pcSeen && conn === 'open' ? ['warn', (nopc ? 'ยังไม่พบโปรแกรมบน PC' : 'กำลังเชื่อมกับโปรแกรมบน PC…') + ' (รหัส ' + code + ') — บน PC เปิดหน้า “นำเข้าบิล” แล้วกด “รับภาพจากมือถือ” ให้รหัสจับคู่ตรงกัน ถ้าไม่ตรงให้สแกน QR บนจอ PC ใหม่ · ภาพที่ถ่ายไว้จะรอส่งเมื่อเชื่อมได้']
       : pcSeen ? ['ok', 'เชื่อมกับโปรแกรมบน PC แล้ว (รหัส ' + code + ') — ถ่ายบิลได้เลย']
       : conn === 'open' ? ['warn', 'ยังไม่พบโปรแกรมบน PC (รหัส ' + code + ') — ถ้าเปิดโปรแกรมไว้แล้ว ให้กด 📱 รับภาพจากมือถือ บน PC แล้วดูว่ารหัสจับคู่ตรงกันไหม ถ้าไม่ตรงให้สแกน QR บนจอ PC ใหม่ แล้วกด “ส่งใหม่” · ภาพที่ส่งไว้รอใน server ได้ประมาณ 3 ชั่วโมง']
       : ['', 'กำลังเชื่อมต่อ…'];
@@ -468,18 +618,30 @@ var TIMLink = (function () {
     app.appendChild(h('ul', { class: 'tips' },
       h('li', { text: 'ใบกำกับหลายหน้า ถ่ายทีละหน้า — โปรแกรมบน PC จะแยกเป็นทีละใบ' }),
       h('li', { text: 'ใช้หน้านี้ซ้ำได้: กด “แชร์” แล้ว “เพิ่มไปยังหน้าจอโฮม” (iPhone) หรือเมนู ⋮ → “เพิ่มลงในหน้าจอหลัก” (Android)' })));
-    app.appendChild(h('p', { class: 'foot', text: 'ภาพถูกเข้ารหัสในมือถือก่อนส่ง — ถ้า PC เปิดอยู่จะส่งตรงถึง PC ไม่เช่นนั้นส่งผ่าน ' + L.cleanRelay(P.relay).replace(/^https?:\/\//, '') + ' ซึ่งเปิดดูภาพไม่ได้ · รหัสจับคู่ ' + L.pairCode(P.topic) + ' · ถ้า PC สร้าง QR ใหม่ ต้องสแกนใหม่' }));
+    app.appendChild(h('p', { class: 'foot', text: isPeer()
+      ? 'ภาพถูกเข้ารหัสในมือถือก่อนส่ง แล้วส่งตรงถึง PC (WebRTC) — ' + PL.cleanServer(P.server) + ' ใช้แค่นัดเชื่อมต่อ เปิดดูภาพไม่ได้ · รหัสจับคู่ ' + L.pairCode(P.topic) + ' · ถ้า PC สร้าง QR ใหม่ ต้องสแกนใหม่'
+      : 'ภาพถูกเข้ารหัสในมือถือก่อนส่ง — ถ้า PC เปิดอยู่จะส่งตรงถึง PC ไม่เช่นนั้นส่งผ่าน ' + L.cleanRelay(P.relay).replace(/^https?:\/\//, '') + ' ซึ่งเปิดดูภาพไม่ได้ · รหัสจับคู่ ' + L.pairCode(P.topic) + ' · ถ้า PC สร้าง QR ใหม่ ต้องสแกนใหม่' }));
   }
   function start() {
     P = readPair(); t0 = Math.floor(Date.now() / 1000) - 2; nonce = Math.random().toString(36).slice(2); paint();
     if (!P) return;
     L.importKey(P.key).then(function (k) {
       key = k;
+      if (isPeer()) {
+        if (!PL.rtcOK()) { conn = 'error'; paint(); return; }
+        conn = 'connecting'; paint(); peerConnect(); return;
+      }
       sub = L.subscribe(P.relay, P.topic + '-r', Math.floor(Date.now() / 1000) - 30, onReply, function (s) { conn = s === 'open' ? 'open' : s === 'error' ? 'error' : conn; paint(); });
       return L.sendJSON(P.relay, P.topic, key, { t: 'hello', dev: device(), ts: Date.now(), n: nonce });
     }).catch(function (e) { conn = 'error'; paint(); console.warn(e); });
   }
-  window.addEventListener('hashchange', function () { if (sub) sub.close(); pcSeen = false; start(); });
+  window.addEventListener('hashchange', function () {
+    if (sub) sub.close();
+    sub = null; clearTimeout(S.t); clearTimeout(S.retryT);
+    if (S.sock) S.sock.close();
+    S.sock = null; S.open = false; S.answer = null; directClose(); pcSeen = false; nopc = false;
+    start();
+  });
   start();
 })();
 </script>
